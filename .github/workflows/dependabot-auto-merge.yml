@@ -136,9 +136,11 @@ jobs:
                 "version-update:semver-minor", "version-update:semver-patch"))' \
               <<<"$DEPS_JSON" >/dev/null; then
             update_type=unknown
-          else
+          elif [ "$update_type" != version-update:semver-major ]; then
             zero_minor=$(jq -r '
-              def major: (. // "" | capture("^v?(?<n>[0-9]+)(?:[.+-]|$)").n | tonumber) // null;
+              def major: (strings
+                | capture("^v?(?<n>[0-9]+)(?:\\.[0-9A-Za-z]+)*(?:[+,-].*)?$").n
+                | tonumber) // null;
               [.[] | select(.updateType == "version-update:semver-minor")
                 | [(.prevVersion | major), (.newVersion | major)]]
               | if any(.[]; any(.[]; . == null)) then "unknown"
