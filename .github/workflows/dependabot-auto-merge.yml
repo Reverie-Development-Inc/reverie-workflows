@@ -55,7 +55,7 @@ on:
         type: string
         default: squash
       major-label:
-        description: label applied to major updates
+        description: label applied to major updates, which include a minor update of a 0.x version
         type: string
         default: "dependencies: major"
       actions-label:
@@ -67,7 +67,7 @@ on:
         type: string
         default: "dependencies: ready"
       unknown-label:
-        description: label for an update without a known type for every dependency
+        description: label for an update without a known type for every dependency, or a minor update without readable versions
         type: string
         default: "dependencies: review"
       hold-groups:
@@ -136,6 +136,17 @@ jobs:
                 "version-update:semver-minor", "version-update:semver-patch"))' \
               <<<"$DEPS_JSON" >/dev/null; then
             update_type=unknown
+          elif [ "$update_type" != version-update:semver-major ]; then
+            zero_minor=$(jq -r '
+              def major: (strings
+                | capture("^v?(?<n>[0-9]+)(?:\\.[0-9A-Za-z]+)*(?:(?:[+-][0-9A-Za-z]+)(?:[.+-][0-9A-Za-z]+)*|(?:,[<>=!~^]*[0-9]+(?:\\.[0-9A-Za-z]+)*)+)?$").n
+                | tonumber) // null;
+              [.[] | select(.updateType == "version-update:semver-minor")
+                | [(.prevVersion | major), (.newVersion | major)]]
+              | if any(.[]; any(.[]; . == null)) then "unknown"
+                elif any(.[]; .[0] == 0) then "version-update:semver-major"
+                else empty end' <<<"$DEPS_JSON")
+            update_type=${zero_minor:-$update_type}
           fi
           # "Is GitHub Actions" fails closed. fetch-metadata reads the ecosystem
           # from the branch name, which pull-request-branch-name options can
@@ -226,9 +237,9 @@ jobs:
               fi
               ;;
             *)
-              echo "::warning::fetch-metadata could not read the update type of every dependency (it reports '$UPDATE_TYPE'), so this PR is not armed. A person reviews it."
+              echo "::warning::fetch-metadata could not read the update type of every dependency, or the versions of a minor update (it reports '$UPDATE_TYPE'), so this PR is not armed. A person reviews it."
               add_label "$UNKNOWN_LABEL" D93F0B "Dependabot update of unknown type: a person reviews it" \
-                "Dependabot update ($DEPS): its update type could not be read, so it is not armed. A person must review it and merge it."
+                "Dependabot update ($DEPS): its update type or version could not be read, so it is not armed. A person must review it and merge it."
               ;;
           esac
           if [ "$hold" = true ]; then
