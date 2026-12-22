@@ -558,7 +558,8 @@ class Triage(unittest.TestCase):
                 self.assertEqual(run.removed_labels(), ["dependencies: ready"])
         run = self.run_job(PATCH, updates=[serde, (PATCH, "0.51.0", "0.51.1"), (PATCH, "0.0.3", "0.0.4"),
                                     (MINOR, "v1.4.0", "v1.5.0"), (MINOR, "1.26.4-bookworm", "1.27.2-bookworm"),
-                                    (MINOR, "3.0.0,>=2.32.0", "3.0.0,>=2.34.0")])
+                                    (MINOR, "3.0.0,>=2.32.0", "3.0.0,>=2.34.0"),
+                                    (MINOR, "v2.0.0+incompatible", "v2.1.0+incompatible")])
         self.assertEqual(run.arms(), ARMED)
         self.assertEqual(run.added_labels(), [])
         run = self.run_job(MAJOR, updates=[(MAJOR, "1.0.0", "2.0.0"), (MINOR, "", "1.3.0")])
@@ -566,7 +567,8 @@ class Triage(unittest.TestCase):
 
     def test_treats_a_minor_update_with_an_unreadable_version_as_unknown(self):
         for previous, new in (("", "1.52.0"), ("1.2.0", ""), ("8fccf151e3ba", "949feb2413d6"),
-                              ("1.2.0", "1."), ("1.2.0", "1.???"), ("1.2.0", 123)):
+                              ("1.2.0", "1."), ("1.2.0", "1.???"), ("1.2.0", 123),
+                              ("1.2.0", "1-???"), ("1.2.0", "1+"), ("1.2.0", "1,???")):
             with self.subTest(previous=previous, new=new):
                 run = self.run_job(MINOR, updates=[(PATCH, "1.0.0", "1.0.1"), (MINOR, previous, new)])
                 self.assertIsNone(run.failed)

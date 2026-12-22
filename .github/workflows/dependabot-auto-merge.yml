@@ -139,7 +139,7 @@ jobs:
           elif [ "$update_type" != version-update:semver-major ]; then
             zero_minor=$(jq -r '
               def major: (strings
-                | capture("^v?(?<n>[0-9]+)(?:\\.[0-9A-Za-z]+)*(?:[+,-].*)?$").n
+                | capture("^v?(?<n>[0-9]+)(?:\\.[0-9A-Za-z]+)*(?:(?:[+-][0-9A-Za-z]+)(?:[.+-][0-9A-Za-z]+)*|(?:,[<>=!~^]*[0-9]+(?:\\.[0-9A-Za-z]+)*)+)?$").n
                 | tonumber) // null;
               [.[] | select(.updateType == "version-update:semver-minor")
                 | [(.prevVersion | major), (.newVersion | major)]]
