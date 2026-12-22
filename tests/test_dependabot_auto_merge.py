@@ -384,10 +384,13 @@ class Triage(unittest.TestCase):
         for name, value in (inputs or {}).items():
             self.assertIn(name, declared, f"the workflow has no input {name!r}")
             values[name] = value
-        # One dependency of the reported type, unless the test lists each one.
-        dependencies = [{"dependencyName": f"dep-{index}", "dependencyType": "direct:production",
-                         "updateType": dependency_type}
-                        for index, dependency_type in enumerate(updates or [update_type])]
+        # One dependency of the reported type, unless the test lists each one, as
+        # an update type or as (update type, previous version, new version).
+        dependencies = []
+        for index, update in enumerate(updates or [update_type]):
+            kind, previous, new = (update, "1.2.0", "1.3.0") if isinstance(update, str) else update
+            dependencies.append({"dependencyName": f"dep-{index}", "dependencyType": "direct:production",
+                                 "updateType": kind, "prevVersion": previous, "newVersion": new})
         outcomes = {}
         outputs = {"meta": {"update-type": update_type, "package-ecosystem": ecosystem,
                             "dependency-group": group, "dependency-names": "left-pad",
@@ -539,6 +542,31 @@ class Triage(unittest.TestCase):
                 self.assertIsNone(run.failed)
                 self.assertEqual(run.arms(), ARMED)
                 self.assertEqual(run.added_labels(), [])
+
+    def test_labels_a_minor_update_of_a_0_x_version_major(self):
+        serde = (PATCH, "1.0.200", "1.0.210")
+        tungstenite = (MINOR, "0.27.0", "0.30.0")
+        async_nats = (MINOR, "0.51.0", "0.52.0")
+        for reported, updates in ((MINOR, [tungstenite]), (MINOR, [async_nats]), (MINOR, [serde, async_nats])):
+            with self.subTest(updates=updates):
+                run = self.run_job(reported, updates=updates, auto_merge_by=WORKFLOW_BOT,
+                                   pr_labels=["dependencies: ready"])
+                self.assertIsNone(run.failed)
+                self.assertEqual(run.arms(), [])
+                self.assertEqual(run.disarms(), DISARMED)
+                self.assertEqual(run.added_labels(), ["dependencies: major"])
+                self.assertEqual(run.removed_labels(), ["dependencies: ready"])
+        run = self.run_job(PATCH, updates=[serde, (PATCH, "0.51.0", "0.51.1"), (MINOR, "v1.4.0", "v1.5.0")])
+        self.assertEqual(run.arms(), ARMED)
+        self.assertEqual(run.added_labels(), [])
+
+    def test_treats_a_minor_update_with_an_unreadable_version_as_unknown(self):
+        for previous, new in (("", "0.52.0"), ("1.2.0", ""), ("8fccf151e3ba", "949feb2413d6")):
+            with self.subTest(previous=previous, new=new):
+                run = self.run_job(MINOR, updates=[(PATCH, "1.0.0", "1.0.1"), (MINOR, previous, new)])
+                self.assertIsNone(run.failed)
+                self.assertEqual(run.arms(), [])
+                self.assertEqual(run.added_labels(), ["dependencies: review"])
 
     def test_arms_a_pr_whose_dependencies_all_have_known_types(self):
         run = self.run_job(MINOR, updates=[PATCH, MINOR, PATCH])
