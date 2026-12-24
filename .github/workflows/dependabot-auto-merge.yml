@@ -67,7 +67,7 @@ on:
         type: string
         default: "dependencies: ready"
       unknown-label:
-        description: label for an update without a known type for every dependency, or a minor update without readable versions
+        description: label for an update without a known type for every dependency, or a minor update or version range without readable versions
         type: string
         default: "dependencies: review"
       hold-groups:
@@ -115,6 +115,7 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
           UPDATE_TYPE: ${{ steps.meta.outputs.update-type }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
           DEPS_JSON: ${{ steps.meta.outputs.updated-dependencies-json }}
           DEPS: ${{ steps.meta.outputs.dependency-names }}
           ECOSYSTEM: ${{ steps.meta.outputs.package-ecosystem }}
@@ -128,26 +129,55 @@ jobs:
           UNKNOWN_LABEL: ${{ inputs.unknown-label }}
         run: |
           set -euo pipefail
-          # fetch-metadata reports the highest update type that it could read
-          # and skips a dependency without one, so every dependency needs a
-          # known type.
-          update_type=$UPDATE_TYPE
-          if ! jq -e 'length > 0 and all(.[]; .updateType | IN("version-update:semver-major",
-                "version-update:semver-minor", "version-update:semver-patch"))' \
-              <<<"$DEPS_JSON" >/dev/null; then
-            update_type=unknown
-          elif [ "$update_type" != version-update:semver-major ]; then
-            zero_minor=$(jq -r '
-              def major: (strings
-                | capture("^v?(?<n>[0-9]+)(?:\\.[0-9A-Za-z]+)*(?:(?:[+-][0-9A-Za-z]+)(?:[.+-][0-9A-Za-z]+)*|(?:,[<>=!~^]*[0-9]+(?:\\.[0-9A-Za-z]+)*)+)?$").n
-                | tonumber) // null;
-              [.[] | select(.updateType == "version-update:semver-minor")
-                | [(.prevVersion | major), (.newVersion | major)]]
-              | if any(.[]; any(.[]; . == null)) then "unknown"
-                elif any(.[]; .[0] == 0) then "version-update:semver-major"
-                else empty end' <<<"$DEPS_JSON")
-            update_type=${zero_minor:-$update_type}
-          fi
+          commit_list=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/commits?per_page=100" --paginate)
+          message=$(jq -rs '.[0][0].commit.message // ""' <<<"$commit_list")
+          update_type=$(jq -rn --arg title "$PR_TITLE" --arg message "$message" '
+            def release:
+              (strings
+                | capture("^v?(?<major>[0-9]+)(?:\\.(?<minor>[0-9A-Za-z]+))?(?:\\.[0-9A-Za-z]+)*(?:[+-][0-9A-Za-z]+(?:[.+-][0-9A-Za-z]+)*)?$")
+                | {major: (.major | tonumber),
+                   minor: (.minor // "0" | if test("^[0-9]+$") then tonumber else null end)}) // null;
+            def lower_bound:
+              [splits(" *, *") | capture("^(?<operator>[!<>=~^]*) *(?<version>.*)$")
+                | {operator, release: (.version | release)}] as $bounds
+              | if any($bounds[]; .release == null) then null
+                elif ($bounds | length) == 1 and $bounds[0].operator == "" then $bounds[0].release
+                else [$bounds[] | select(.operator | IN("<", "<=", "!=") | not)]
+                  | if all(.[]; .operator | IN(">=", ">", "=", "==", "===", "~=", "~>", "~", "^")) then map(.release) else [] end
+                  | if length == 1 then .[0] else null end
+                end;
+            def named_range:
+              capture("\\b[Uu]pdate .* requirement from (?<old>\\S*? ?v?[0-9]\\S*) to (?<new>\\S*? ?v?[0-9]\\S*)");
+            def range_type($from; $to):
+              if any($from, $to; .minor == null) then "unknown"
+              elif $from.major != $to.major then "version-update:semver-major"
+              elif $from.minor != $to.minor then "version-update:semver-minor"
+              else "version-update:semver-patch" end;
+            def classify($named; $ranges):
+              ((.prevVersion | strings) // "") as $reported
+              | ($reported | test("^[!<>=~^]|,")) as $operators
+              | ((.newVersion | strings) // "" | lower_bound) as $to
+              | (if $named == null then (if $ranges and ($operators | not) then "" else $reported end)
+                 elif $reported != "" and ($named.old | sub("^[!<>=~^]* ?"; "")) == $reported and ($named.new | lower_bound) == $to
+                 then $named.old
+                 else "" end | lower_bound) as $from
+              | (if $named != null or $ranges or $operators then range_type($from; $to) else .updateType end)
+              | if . != "version-update:semver-minor" then .
+                elif $from == null or $to == null then "unknown"
+                elif $from.major == 0 then "version-update:semver-major"
+                else . end;
+            any($message | split("\n")[]; startswith("Updates the requirements on ")) as $ranges
+            | ($message | split("\n")[0] // "") as $subject
+            | (first(($subject, (if $ranges and ($subject | test("\\b[Uu]pdate .* requirement( in |$)")) then $title else empty end))
+                | named_range) // null) as $named
+            | input
+            | if length == 0 or any(.[]; .updateType | IN("version-update:semver-major",
+                "version-update:semver-minor", "version-update:semver-patch") | not) then "unknown"
+              else
+                [to_entries[] | .key as $index | .value | classify(if $index == 0 then $named else null end; $ranges)] as $types
+                | first(("version-update:semver-major", "unknown", "version-update:semver-minor",
+                    "version-update:semver-patch") | select(IN($types[])))
+              end' <<<"$DEPS_JSON") || update_type=unknown
           # "Is GitHub Actions" fails closed. fetch-metadata reads the ecosystem
           # from the branch name, which pull-request-branch-name options can
           # change or drop, so a changed workflow or action file counts too.
@@ -169,8 +199,7 @@ jobs:
           # the signature of the committer, and Dependabot's commits have the
           # committer web-flow, so a maintainer who amends or rebases with
           # signing keeps the author but not the committer.
-          commits=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/commits?per_page=100" --paginate \
-            --jq "$COMMIT_JQ")
+          commits=$(jq -r "$COMMIT_JQ" <<<"$commit_list")
           count=$(grep -c . <<<"$commits" || true)
           foreign=$(grep -cvE "$DEPENDABOT_COMMIT_RE" <<<"$commits" || true)
           # The newest commit that was checked. Auto-merge is armed for it only.
@@ -237,7 +266,7 @@ jobs:
               fi
               ;;
             *)
-              echo "::warning::fetch-metadata could not read the update type of every dependency, or the versions of a minor update (it reports '$UPDATE_TYPE'), so this PR is not armed. A person reviews it."
+              echo "::warning::fetch-metadata could not read the update type of every dependency, or the versions of a minor update or a version range (it reports '$UPDATE_TYPE'), so this PR is not armed. A person reviews it."
               add_label "$UNKNOWN_LABEL" D93F0B "Dependabot update of unknown type: a person reviews it" \
                 "Dependabot update ($DEPS): its update type or version could not be read, so it is not armed. A person must review it and merge it."
               ;;
