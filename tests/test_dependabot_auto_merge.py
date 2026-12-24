@@ -79,9 +79,10 @@ case "$1 $2" in
     # Like the API: oldest commit first, 250 commits at most, and per_page
     # commits a page (30 by default). Without --paginate, gh returns page 1.
     limit=$(sed -n 's/.*[?&]per_page=\([0-9]*\).*/\1/p' <<<"$2")
-    limit=${limit:-30}
-    for arg in "$@"; do [ "$arg" = --paginate ] && limit=250; done
-    body=$(jq -c --argjson n "$limit" '.[:$n]' "$STUB_COMMITS_FILE") ;;
+    limit=${limit:-30} total=$limit
+    for arg in "$@"; do [ "$arg" = --paginate ] && total=250; done
+    body=$(jq -c --argjson n "$limit" --argjson total "$total" \
+      '.[:$total] | if length == 0 then . else range(0; length; $n) as $i | .[$i:$i + $n] end' "$STUB_COMMITS_FILE") ;;
   "api repos/org/repo/labels/"*)
     name=$("$STUB_PYTHON" -c 'import sys, urllib.parse; print(urllib.parse.unquote(sys.argv[1]))' \
       "${2#repos/org/repo/labels/}")
@@ -185,6 +186,17 @@ def step_script(name):
             if step.get("name") == name:
                 return step["run"]
     raise AssertionError(f"step {name!r} not found in {WORKFLOW}")
+
+
+def commit_with_message(message):
+    return dict(DEPENDABOT_COMMIT, commit=dict(DEPENDABOT_COMMIT["commit"], message=message))
+
+
+def commit_for_title(title):
+    """The commit that Dependabot makes for a PR title: a subject over 72 characters loses its range."""
+    subject = title if len(title) <= 72 else re.sub(r" from .+? to .+?(?= in /|$)", "", title)
+    intro = "Updates the requirements on" if " requirement " in title else "Bumps"
+    return commit_with_message(f"{subject}\n\n{intro} [a](https://example.com/a) to permit the latest version.")
 
 
 def workflow_env():
@@ -415,6 +427,8 @@ class Triage(unittest.TestCase):
             self.assertIn(expression, context, f"the job runner cannot evaluate {expression!r}")
             return context[expression]
 
+        if commits is None:
+            commits = [commit_for_title(title)]
         tmp = pathlib.Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp)
         base_env = install_stub(tmp, repo_labels)
@@ -440,8 +454,7 @@ class Triage(unittest.TestCase):
         context["github.event.pull_request.title"] = title
         context["github.event.pull_request.head.sha"] = (
             event_head if event_head is not None else (commits or [DEPENDABOT_COMMIT])[-1]["sha"])
-        if commits is not None:
-            pathlib.Path(base_env["STUB_COMMITS_FILE"]).write_text(json.dumps(commits))
+        pathlib.Path(base_env["STUB_COMMITS_FILE"]).write_text(json.dumps(commits))
 
         def should_run(step, job_failed):
             """Evaluates `if:` as GitHub does, for a subset of its expression syntax.
@@ -560,7 +573,6 @@ class Triage(unittest.TestCase):
                 self.assertEqual(run.removed_labels(), ["dependencies: ready"])
         run = self.run_job(PATCH, updates=[serde, (PATCH, "0.51.0", "0.51.1"), (PATCH, "0.0.3", "0.0.4"),
                                     (MINOR, "v1.4.0", "v1.5.0"), (MINOR, "1.26.4-bookworm", "1.27.2-bookworm"),
-                                    (MINOR, "3.0.0,>=2.32.0", "3.0.0,>=2.34.0"),
                                     (MINOR, "v2.0.0+incompatible", "v2.1.0+incompatible")])
         self.assertEqual(run.arms(), ARMED)
         self.assertEqual(run.added_labels(), [])
@@ -604,6 +616,8 @@ class Triage(unittest.TestCase):
             ("Update a requirement from <4.0,>=3.1 to >=3.2,<4.0", (MINOR, "3.0.0", "3.2.0")),
             ("Update a requirement from <4.0,>=3.1 to >=3.3,<4.0", (MINOR, "4.0,>=3.1", "3.2.0")),
             ("Update a requirement from >=3.0.0,>=2.34.0 to >=3.10.0,<4.0.0", (MINOR, "3.0.0,>=2.34.0", "3.10.0")),
+            ("Update a requirement from 5.0.0,>=4.1.6 to >=4.2.10,<5.0.0", (MAJOR, "5.0.0,>=4.1.6", "4.2.10")),
+            ("Update a requirement from <>5.0.0,>=4.1.6 to >=4.2.10,<5.0.0", (MAJOR, "5.0.0,>=4.1.6", "4.2.10")),
             ("Update a requirement from <4.0,>=3.1 to >=nightly", (MINOR, "4.0,>=3.1", "nightly")),
             ("Bump the all group with 1 update", (PATCH, "3.0,<4.0", "3.0.1")),
         )
@@ -620,6 +634,15 @@ class Triage(unittest.TestCase):
         edited = "Update a requirement from >=3.0 to >=3.10,<4.0"
         ranges = "Update the all group in /validation\n\n" + requirements
         cases = (
+            ("an edited title cannot turn a verified major bump into a range",
+             "Update a requirement from >=2.0.0,!=1.0.0 to >=2.0.0",
+             "Bump a from 1.0.0 to 2.0.0\n\nBumps [a](https://example.com/a) from 1.0.0 to 2.0.0.",
+             [(MAJOR, "1.0.0", "2.0.0")], "major"),
+            ("an edited title cannot name the range of a group",
+             "Update a requirement from >=3.10.0,<3.0 to >=3.10.0", ranges, [(MINOR, "<3.0", "3.10.0")], "review"),
+            ("an edited title cannot add a bound",
+             "Update a requirement from >=3.10.0,<3.0 to >=3.10.0",
+             "Update a requirement in /servers/indexer\n\n" + requirements, [(MINOR, "3.0", "3.10.0")], "review"),
             ("the subject outranks an edited title", edited,
              "Update a requirement from <3.0 to <4.0\n\n" + requirements, [(MINOR, "3.0", "3.10.0")], "review"),
             ("the title names the range that a long subject drops",
@@ -635,9 +658,8 @@ class Triage(unittest.TestCase):
         )
         for case, title, message, updates, label in cases:
             with self.subTest(case):
-                commit = dict(DEPENDABOT_COMMIT, commit=dict(DEPENDABOT_COMMIT["commit"], message=message))
                 run = self.run_job(updates[-1][0], ecosystem="pip", group="all", updates=updates, title=title,
-                                   commits=[commit])
+                                   commits=[commit_with_message(message)])
                 self.assertIsNone(run.failed)
                 self.assertEqual(run.arms(), [] if label else ARMED)
                 self.assertEqual(run.added_labels(), [f"dependencies: {label}"] if label else [])
@@ -761,7 +783,7 @@ class Triage(unittest.TestCase):
     def test_reads_every_page_of_commits(self):
         # 150 commits take more than one page of 30, or of 100.
         with self.subTest("a person's commit on the last page"):
-            run = self.run_job(PATCH, commits=[DEPENDABOT_COMMIT] * 149 + [PERSON_COMMIT])
+            run = self.run_job(PATCH, commits=[DEPENDABOT_COMMIT] * 148 + [PERSON_COMMIT, DEPENDABOT_COMMIT])
             self.assertIsNone(run.failed)
             self.assertEqual(run.arms(), [])
             self.assertEqual(run.added_labels(), ["dependencies: ready"])

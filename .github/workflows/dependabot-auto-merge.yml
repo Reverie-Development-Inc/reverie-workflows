@@ -142,7 +142,8 @@ jobs:
                 | {operator, release: (.version | release)}] as $bounds
               | if any($bounds[]; .release == null) then null
                 elif ($bounds | length) == 1 and $bounds[0].operator == "" then $bounds[0].release
-                else [$bounds[] | select(.operator | IN(">=", ">", "=", "==", "===", "~=", "~>", "~", "^")).release]
+                else [$bounds[] | select(.operator | IN("<", "<=", "!=") | not)]
+                  | if all(.[]; .operator | IN(">=", ">", "=", "==", "===", "~=", "~>", "~", "^")) then map(.release) else [] end
                   | if length == 1 then .[0] else null end
                 end;
             def named_range:
@@ -157,7 +158,7 @@ jobs:
               | ($reported | test("^[!<>=~^]|,")) as $operators
               | ((.newVersion | strings) // "" | lower_bound) as $to
               | (if $named == null then (if $ranges and ($operators | not) then "" else $reported end)
-                 elif $reported != "" and ($named.old | endswith($reported)) and ($named.new | lower_bound) == $to
+                 elif $reported != "" and ($named.old | sub("^[!<>=~^]* ?"; "")) == $reported and ($named.new | lower_bound) == $to
                  then $named.old
                  else "" end | lower_bound) as $from
               | (if $named != null or $ranges or $operators then range_type($from; $to) else .updateType end)
@@ -165,8 +166,10 @@ jobs:
                 elif $from == null or $to == null then "unknown"
                 elif $from.major == 0 then "version-update:semver-major"
                 else . end;
-            (first((($message | split("\n")[0]), $title) | strings | named_range) // null) as $named
-            | any($message | split("\n")[]; startswith("Updates the requirements on ")) as $ranges
+            any($message | split("\n")[]; startswith("Updates the requirements on ")) as $ranges
+            | ($message | split("\n")[0] // "") as $subject
+            | (first(($subject, (if $ranges and ($subject | test("\\b[Uu]pdate .* requirement\\b")) then $title else empty end))
+                | named_range) // null) as $named
             | input
             | if length == 0 or any(.[]; .updateType | IN("version-update:semver-major",
                 "version-update:semver-minor", "version-update:semver-patch") | not) then "unknown"
