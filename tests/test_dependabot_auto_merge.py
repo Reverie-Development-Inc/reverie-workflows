@@ -584,6 +584,8 @@ class Triage(unittest.TestCase):
              (PATCH, "6.0.4", "6.0.5"), PATCH),
             ("Update rand requirement from 0.8 to 0.9", (MINOR, "0.8", "0.9.2"), MAJOR),
             ("Bump the all group with 1 update", (MINOR, "<3.0.0,>=2.34.0", "3.10.0"), MAJOR),
+            ("Update fastmcp requirement from <5.0.0,>=4.1.6 to >=4.2.10,<5.0.0 in /servers/rag in the all group",
+             (MAJOR, "5.0.0,>=4.1.6", "4.2.10"), MINOR),
         )
         for title, update, expected in cases:
             with self.subTest(title=title):
@@ -600,6 +602,8 @@ class Triage(unittest.TestCase):
             ("Update a requirement from <4.0,>=3.x to >=3.10.0,<4.0", (MINOR, "4.0,>=3.x", "3.10.0")),
             ("Update a requirement from ==3.* to ==4.*", (MAJOR, "3.*", "4.0.0")),
             ("Update a requirement from <4.0,>=3.1 to >=3.2,<4.0", (MINOR, "3.0.0", "3.2.0")),
+            ("Update a requirement from <4.0,>=3.1 to >=3.3,<4.0", (MINOR, "4.0,>=3.1", "3.2.0")),
+            ("Update a requirement from >=3.0.0,>=2.34.0 to >=3.10.0,<4.0.0", (MINOR, "3.0.0,>=2.34.0", "3.10.0")),
             ("Update a requirement from <4.0,>=3.1 to >=nightly", (MINOR, "4.0,>=3.1", "nightly")),
             ("Bump the all group with 1 update", (PATCH, "3.0,<4.0", "3.0.1")),
         )
@@ -609,6 +613,34 @@ class Triage(unittest.TestCase):
                 self.assertIsNone(run.failed)
                 self.assertEqual(run.arms(), [])
                 self.assertEqual(run.added_labels(), ["dependencies: review"])
+
+    def test_reads_a_range_from_the_verified_commit_message_before_the_title(self):
+        requirements = "Updates the requirements on [a](https://example.com/a) to permit the latest version."
+        group = "Bump the all group with 2 updates"
+        edited = "Update a requirement from >=3.0 to >=3.10,<4.0"
+        ranges = "Update the all group in /validation\n\n" + requirements
+        cases = (
+            ("the subject outranks an edited title", edited,
+             "Update a requirement from <3.0 to <4.0\n\n" + requirements, [(MINOR, "3.0", "3.10.0")], "review"),
+            ("the title names the range that a long subject drops",
+             "Update a requirement from <3.0.0,>=2.34.0 to >=3.10.0,<4.0.0 in /servers/indexer",
+             "Update a requirement in /servers/indexer\n\n" + requirements, [(MINOR, "3.0.0,>=2.34.0", "3.10.0")],
+             "major"),
+            ("a group member lost the operator of <3.0", group, ranges,
+             [(PATCH, "1.2.0", "1.2.1"), (MINOR, "3.0", "3.10.0")], "review"),
+            ("a group's first member lost the operator of <3.0", group, ranges, [(MINOR, "3.0", "3.10.0")], "review"),
+            ("a grouped patch update", group,
+             group + "\n\nBumps the all group with 2 updates: [a](https://example.com/a) and b.",
+             [(PATCH, "1.2.0", "1.2.1"), (PATCH, "3.0.1", "3.0.2")], None),
+        )
+        for case, title, message, updates, label in cases:
+            with self.subTest(case):
+                commit = dict(DEPENDABOT_COMMIT, commit=dict(DEPENDABOT_COMMIT["commit"], message=message))
+                run = self.run_job(updates[-1][0], ecosystem="pip", group="all", updates=updates, title=title,
+                                   commits=[commit])
+                self.assertIsNone(run.failed)
+                self.assertEqual(run.arms(), [] if label else ARMED)
+                self.assertEqual(run.added_labels(), [f"dependencies: {label}"] if label else [])
 
     def test_treats_a_minor_update_with_an_unreadable_version_as_unknown(self):
         for previous, new in (("", "1.52.0"), ("1.2.0", ""), ("8fccf151e3ba", "949feb2413d6"),

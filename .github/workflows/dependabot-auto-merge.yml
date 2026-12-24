@@ -129,7 +129,9 @@ jobs:
           UNKNOWN_LABEL: ${{ inputs.unknown-label }}
         run: |
           set -euo pipefail
-          update_type=$(jq -rn --arg title "$PR_TITLE" '
+          commit_list=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/commits?per_page=100" --paginate)
+          message=$(jq -rs '.[0][0].commit.message // ""' <<<"$commit_list")
+          update_type=$(jq -rn --arg title "$PR_TITLE" --arg message "$message" '
             def release:
               (strings
                 | capture("^v?(?<major>[0-9]+)(?:\\.(?<minor>[0-9A-Za-z]+))?(?:\\.[0-9A-Za-z]+)*(?:[+-][0-9A-Za-z]+(?:[.+-][0-9A-Za-z]+)*)?$")
@@ -141,32 +143,35 @@ jobs:
               | if any($bounds[]; .release == null) then null
                 elif ($bounds | length) == 1 and $bounds[0].operator == "" then $bounds[0].release
                 else [$bounds[] | select(.operator | IN(">=", ">", "=", "==", "===", "~=", "~>", "~", "^")).release]
-                  | max_by([.major, .minor])
+                  | if length == 1 then .[0] else null end
                 end;
+            def named_range:
+              capture("\\b[Uu]pdate .* requirement from (?<old>\\S*? ?v?[0-9]\\S*) to (?<new>\\S*? ?v?[0-9]\\S*)");
             def range_type($from; $to):
               if any($from, $to; .minor == null) then "unknown"
               elif $from.major != $to.major then "version-update:semver-major"
               elif $from.minor != $to.minor then "version-update:semver-minor"
               else "version-update:semver-patch" end;
-            def classify($titled):
+            def classify($named; $ranges):
               ((.prevVersion | strings) // "") as $reported
+              | ($reported | test("^[!<>=~^]|,")) as $operators
               | ((.newVersion | strings) // "" | lower_bound) as $to
-              | (if $titled == null then $reported
-                 elif $reported != "" and ($titled | endswith($reported)) then $titled
-                 else "" end) as $previous
-              | ($previous | lower_bound) as $from
-              | (if $titled != null or ($previous | test("^[!<>=~^]|,"))
-                 then range_type($from; $to) else .updateType end)
+              | (if $named == null then (if $ranges and ($operators | not) then "" else $reported end)
+                 elif $reported != "" and ($named.old | endswith($reported)) and ($named.new | lower_bound) == $to
+                 then $named.old
+                 else "" end | lower_bound) as $from
+              | (if $named != null or $ranges or $operators then range_type($from; $to) else .updateType end)
               | if . != "version-update:semver-minor" then .
                 elif $from == null or $to == null then "unknown"
                 elif $from.major == 0 then "version-update:semver-major"
                 else . end;
-            (($title | capture("\\b[Uu]pdate .* requirement from (?<range>\\S*? ?v?[0-9]\\S*) to ").range) // null) as $titled
+            (first((($message | split("\n")[0]), $title) | strings | named_range) // null) as $named
+            | any($message | split("\n")[]; startswith("Updates the requirements on ")) as $ranges
             | input
             | if length == 0 or any(.[]; .updateType | IN("version-update:semver-major",
                 "version-update:semver-minor", "version-update:semver-patch") | not) then "unknown"
               else
-                [to_entries[] | .key as $index | .value | classify(if $index == 0 then $titled else null end)] as $types
+                [to_entries[] | .key as $index | .value | classify(if $index == 0 then $named else null end; $ranges)] as $types
                 | first(("version-update:semver-major", "unknown", "version-update:semver-minor",
                     "version-update:semver-patch") | select(IN($types[])))
               end' <<<"$DEPS_JSON") || update_type=unknown
@@ -191,8 +196,7 @@ jobs:
           # the signature of the committer, and Dependabot's commits have the
           # committer web-flow, so a maintainer who amends or rebases with
           # signing keeps the author but not the committer.
-          commits=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/commits?per_page=100" --paginate \
-            --jq "$COMMIT_JQ")
+          commits=$(jq -r "$COMMIT_JQ" <<<"$commit_list")
           count=$(grep -c . <<<"$commits" || true)
           foreign=$(grep -cvE "$DEPENDABOT_COMMIT_RE" <<<"$commits" || true)
           # The newest commit that was checked. Auto-merge is armed for it only.
