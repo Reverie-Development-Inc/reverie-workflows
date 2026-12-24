@@ -168,7 +168,7 @@ jobs:
                 else . end;
             any($message | split("\n")[]; startswith("Updates the requirements on ")) as $ranges
             | ($message | split("\n")[0] // "") as $subject
-            | (first(($subject, (if $ranges and ($subject | test("\\b[Uu]pdate .* requirement\\b")) then $title else empty end))
+            | (first(($subject, (if $ranges and ($subject | test("\\b[Uu]pdate .* requirement( in |$)")) then $title else empty end))
                 | named_range) // null) as $named
             | input
             | if length == 0 or any(.[]; .updateType | IN("version-update:semver-major",
