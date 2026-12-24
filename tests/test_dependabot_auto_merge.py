@@ -377,7 +377,8 @@ class Triage(unittest.TestCase):
     def run_job(self, update_type, ecosystem="npm_and_yarn", group="", inputs=None, updates=None,
                 pr_labels=(), repo_labels=(), late_labels=(), create_fail=False, auto_merge_by=None,
                 files=("package.json",), files_fail=False, meta_fails=False, commits=None,
-                commits_fail=False, event_head=None, arm_fails=False, rules=None):
+                commits_fail=False, event_head=None, arm_fails=False, rules=None,
+                title="Bump left-pad from 1.2.0 to 1.3.0"):
         doc = yaml.safe_load(WORKFLOW.read_text())
         declared = doc[True]["workflow_call"]["inputs"]  # PyYAML reads the key `on` as True.
         values = {name: spec.get("default", "") for name, spec in declared.items()}
@@ -436,6 +437,7 @@ class Triage(unittest.TestCase):
         # The head commit that the event names: the PR's newest commit, unless
         # the test moves the head after the event.
         context = dict(CONTEXT)
+        context["github.event.pull_request.title"] = title
         context["github.event.pull_request.head.sha"] = (
             event_head if event_head is not None else (commits or [DEPENDABOT_COMMIT])[-1]["sha"])
         if commits is not None:
@@ -564,6 +566,49 @@ class Triage(unittest.TestCase):
         self.assertEqual(run.added_labels(), [])
         run = self.run_job(MAJOR, updates=[(MAJOR, "1.0.0", "2.0.0"), (MINOR, "", "1.3.0")])
         self.assertEqual(run.added_labels(), ["dependencies: major"])
+
+    def test_classifies_a_version_range_by_its_lower_bound(self):
+        cases = (
+            ("Update google-genai requirement from <3.0.0,>=2.34.0 to >=3.10.0,<4.0.0 in /servers/indexer",
+             (MINOR, "3.0.0,>=2.34.0", "3.10.0"), MAJOR),
+            ("Update pyyaml requirement from <7.0.0,>=6.0.3 to >=6.0.5,<7.0.0 in /servers/rag",
+             (MAJOR, "7.0.0,>=6.0.3", "6.0.5"), PATCH),
+            ("Update uvicorn requirement from <1.0.0,>=0.54.0 to >=0.57.0,<1.0.0 in /servers/rag",
+             (MAJOR, "1.0.0,>=0.54.0", "0.57.0"), MAJOR),
+            ("Bump python from 3.14-slim to 3.15-slim in /rag in the all-minor-patch group",
+             (MINOR, "3.14-slim", "3.15-slim"), MINOR),
+            ("Update fastmcp requirement from <5.0.0,>=4.1.6 to >=4.2.10,<5.0.0 in /servers/rag",
+             (MAJOR, "5.0.0,>=4.1.6", "4.2.10"), MINOR),
+            ("Update pymupdf requirement from <3.0.0,>=2 to >=2.2,<3.0.0", (MAJOR, "3.0.0,>=2", "2.2"), MINOR),
+            ("build(deps): update pyyaml requirement from >=6.0.4 to >=6.0.5 in /validation",
+             (PATCH, "6.0.4", "6.0.5"), PATCH),
+            ("Update rand requirement from 0.8 to 0.9", (MINOR, "0.8", "0.9.2"), MAJOR),
+            ("Bump the all group with 1 update", (MINOR, "<3.0.0,>=2.34.0", "3.10.0"), MAJOR),
+        )
+        for title, update, expected in cases:
+            with self.subTest(title=title):
+                run = self.run_job(update[0], ecosystem="pip", updates=[update], title=title)
+                self.assertIsNone(run.failed)
+                self.assertEqual(run.arms(), [] if expected == MAJOR else ARMED)
+                self.assertEqual(run.added_labels(), ["dependencies: major"] if expected == MAJOR else [])
+
+    def test_treats_a_version_range_without_a_readable_lower_bound_as_unknown(self):
+        cases = (
+            ("Update a requirement from <3.0 to <4.0", (MINOR, "3.0", "3.10.0")),
+            ("Update a requirement from <=3.0 to <=3.1", (MINOR, "3.0", "3.1.0")),
+            ("Update a requirement from !=3.1,<4.0 to !=3.1,<5.0", (MINOR, "3.1,<4.0", "3.2.0")),
+            ("Update a requirement from <4.0,>=3.x to >=3.10.0,<4.0", (MINOR, "4.0,>=3.x", "3.10.0")),
+            ("Update a requirement from ==3.* to ==4.*", (MAJOR, "3.*", "4.0.0")),
+            ("Update a requirement from <4.0,>=3.1 to >=3.2,<4.0", (MINOR, "3.0.0", "3.2.0")),
+            ("Update a requirement from <4.0,>=3.1 to >=nightly", (MINOR, "4.0,>=3.1", "nightly")),
+            ("Bump the all group with 1 update", (PATCH, "3.0,<4.0", "3.0.1")),
+        )
+        for title, update in cases:
+            with self.subTest(title=title):
+                run = self.run_job(update[0], ecosystem="pip", updates=[update], title=title)
+                self.assertIsNone(run.failed)
+                self.assertEqual(run.arms(), [])
+                self.assertEqual(run.added_labels(), ["dependencies: review"])
 
     def test_treats_a_minor_update_with_an_unreadable_version_as_unknown(self):
         for previous, new in (("", "1.52.0"), ("1.2.0", ""), ("8fccf151e3ba", "949feb2413d6"),

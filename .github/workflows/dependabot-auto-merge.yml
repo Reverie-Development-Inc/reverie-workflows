@@ -67,7 +67,7 @@ on:
         type: string
         default: "dependencies: ready"
       unknown-label:
-        description: label for an update without a known type for every dependency, or a minor update without readable versions
+        description: label for an update without a known type for every dependency, or a minor update or version range without readable versions
         type: string
         default: "dependencies: review"
       hold-groups:
@@ -115,6 +115,7 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
           UPDATE_TYPE: ${{ steps.meta.outputs.update-type }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
           DEPS_JSON: ${{ steps.meta.outputs.updated-dependencies-json }}
           DEPS: ${{ steps.meta.outputs.dependency-names }}
           ECOSYSTEM: ${{ steps.meta.outputs.package-ecosystem }}
@@ -128,26 +129,47 @@ jobs:
           UNKNOWN_LABEL: ${{ inputs.unknown-label }}
         run: |
           set -euo pipefail
-          # fetch-metadata reports the highest update type that it could read
-          # and skips a dependency without one, so every dependency needs a
-          # known type.
-          update_type=$UPDATE_TYPE
-          if ! jq -e 'length > 0 and all(.[]; .updateType | IN("version-update:semver-major",
-                "version-update:semver-minor", "version-update:semver-patch"))' \
-              <<<"$DEPS_JSON" >/dev/null; then
-            update_type=unknown
-          elif [ "$update_type" != version-update:semver-major ]; then
-            zero_minor=$(jq -r '
-              def major: (strings
-                | capture("^v?(?<n>[0-9]+)(?:\\.[0-9A-Za-z]+)*(?:(?:[+-][0-9A-Za-z]+)(?:[.+-][0-9A-Za-z]+)*|(?:,[<>=!~^]*[0-9]+(?:\\.[0-9A-Za-z]+)*)+)?$").n
-                | tonumber) // null;
-              [.[] | select(.updateType == "version-update:semver-minor")
-                | [(.prevVersion | major), (.newVersion | major)]]
-              | if any(.[]; any(.[]; . == null)) then "unknown"
-                elif any(.[]; .[0] == 0) then "version-update:semver-major"
-                else empty end' <<<"$DEPS_JSON")
-            update_type=${zero_minor:-$update_type}
-          fi
+          update_type=$(jq -rn --arg title "$PR_TITLE" '
+            def release:
+              (strings
+                | capture("^v?(?<major>[0-9]+)(?:\\.(?<minor>[0-9A-Za-z]+))?(?:\\.[0-9A-Za-z]+)*(?:[+-][0-9A-Za-z]+(?:[.+-][0-9A-Za-z]+)*)?$")
+                | {major: (.major | tonumber),
+                   minor: (.minor // "0" | if test("^[0-9]+$") then tonumber else null end)}) // null;
+            def lower_bound:
+              [splits(" *, *") | capture("^(?<operator>[!<>=~^]*) *(?<version>.*)$")
+                | {operator, release: (.version | release)}] as $bounds
+              | if any($bounds[]; .release == null) then null
+                elif ($bounds | length) == 1 and $bounds[0].operator == "" then $bounds[0].release
+                else [$bounds[] | select(.operator | IN(">=", ">", "=", "==", "===", "~=", "~>", "~", "^")).release]
+                  | max_by([.major, .minor])
+                end;
+            def range_type($from; $to):
+              if any($from, $to; .minor == null) then "unknown"
+              elif $from.major != $to.major then "version-update:semver-major"
+              elif $from.minor != $to.minor then "version-update:semver-minor"
+              else "version-update:semver-patch" end;
+            def classify($titled):
+              ((.prevVersion | strings) // "") as $reported
+              | ((.newVersion | strings) // "" | lower_bound) as $to
+              | (if $titled == null then $reported
+                 elif $reported != "" and ($titled | endswith($reported)) then $titled
+                 else "" end) as $previous
+              | ($previous | lower_bound) as $from
+              | (if $titled != null or ($previous | test("^[!<>=~^]|,"))
+                 then range_type($from; $to) else .updateType end)
+              | if . != "version-update:semver-minor" then .
+                elif $from == null or $to == null then "unknown"
+                elif $from.major == 0 then "version-update:semver-major"
+                else . end;
+            (($title | capture("\\b[Uu]pdate .* requirement from (?<range>\\S*? ?v?[0-9]\\S*) to ").range) // null) as $titled
+            | input
+            | if length == 0 or any(.[]; .updateType | IN("version-update:semver-major",
+                "version-update:semver-minor", "version-update:semver-patch") | not) then "unknown"
+              else
+                [to_entries[] | .key as $index | .value | classify(if $index == 0 then $titled else null end)] as $types
+                | first(("version-update:semver-major", "unknown", "version-update:semver-minor",
+                    "version-update:semver-patch") | select(IN($types[])))
+              end' <<<"$DEPS_JSON") || update_type=unknown
           # "Is GitHub Actions" fails closed. fetch-metadata reads the ecosystem
           # from the branch name, which pull-request-branch-name options can
           # change or drop, so a changed workflow or action file counts too.
@@ -237,7 +259,7 @@ jobs:
               fi
               ;;
             *)
-              echo "::warning::fetch-metadata could not read the update type of every dependency, or the versions of a minor update (it reports '$UPDATE_TYPE'), so this PR is not armed. A person reviews it."
+              echo "::warning::fetch-metadata could not read the update type of every dependency, or the versions of a minor update or a version range (it reports '$UPDATE_TYPE'), so this PR is not armed. A person reviews it."
               add_label "$UNKNOWN_LABEL" D93F0B "Dependabot update of unknown type: a person reviews it" \
                 "Dependabot update ($DEPS): its update type or version could not be read, so it is not armed. A person must review it and merge it."
               ;;
